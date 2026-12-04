@@ -296,6 +296,29 @@
     pointer-events: auto;
   }
   .tile .ctrl-grp.right { justify-content: flex-end; }
+  /* Detailed-time window. It hangs off the bottom of the control bar, so it
+     always sits just under the buttons even when they wrap to two rows in a
+     tiny tile, and it ignores taps so it can never cover a player control.
+     Tabular digits keep its width steady while the numbers tick. */
+  .tile .time-badge {
+    position: absolute;
+    top: 100%;
+    left: 0;
+    margin-top: 4px;
+    display: none;
+    pointer-events: none;
+    padding: 4px 6px;
+    border-radius: 6px;
+    background: rgba(0,0,0,.7);
+    color: #fff;
+    font: 600 11px/1.35 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+    white-space: pre;
+  }
+  body.show-time .tile .time-badge { display: block; }
+  @container (max-width: 175px) {
+    .tile .time-badge { font-size: 10px; padding: 3px 5px; }
+  }
   .tile .ctrl-bar button {
     flex: 0 0 auto;
     height: 26px;
@@ -432,7 +455,7 @@
   }
   #settings ol { padding-left: 18px; }
   #settings a { color: var(--accent); }
-  #settings input {
+  #settings input[type="text"] {
     width: 100%;
     background: var(--panel2);
     border: 1px solid #3a3a3e;
@@ -443,6 +466,16 @@
     outline: none;
     margin-bottom: 12px;
   }
+  #settings .check-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13.5px;
+    font-weight: 600;
+    margin-bottom: 6px;
+    cursor: pointer;
+  }
+  #settings .check-row input { width: 17px; height: 17px; accent-color: var(--accent); }
   #settings .row { display: flex; gap: 8px; justify-content: flex-end; }
 
   /* toast */
@@ -491,6 +524,8 @@
     <input type="text" id="skip-input" inputmode="decimal" placeholder="10" autocomplete="off" spellcheck="false">
     <p><b style="color:var(--text)">Default loop length</b> — every tile carries its own loop length, shown on its ⟳ button; <b style="color:var(--text)">long-press a tile's ⟳ to change just that tile</b>. This value is what tiles start from. Tapping ⟳ loops the tile from that moment for its own length.</p>
     <input type="text" id="loop-input" inputmode="decimal" placeholder="10" autocomplete="off" spellcheck="false">
+    <label class="check-row"><input type="checkbox" id="time-toggle"> Show detailed time</label>
+    <p>Adds a small window under each video's controls with the exact position to the hundredth of a second, the video's length, and the loop range while ⟳ is on.</p>
     <div class="row">
       <button class="bar-btn" id="btn-settings-close">Close</button>
       <button class="bar-btn primary" id="btn-settings-save">Save</button>
@@ -610,6 +645,7 @@ for (var i = 0; i < N_TILES; i++) {
         '<button class="sound-btn" aria-label="Toggle sound">🔇</button>' +
         '<button class="close-btn" aria-label="Close video">✕</button>' +
       '</div>' +
+      '<div class="time-badge" aria-hidden="true"></div>' +
     '</div>';
   grid.appendChild(tile);
 
@@ -1115,11 +1151,73 @@ window.onYouTubeIframeAPIReady = function () {
   document.head.appendChild(s);
 })();
 
+/* ---------- detailed time ---------- */
+// 71.536 -> "1:11.53", 3725.5 -> "1:02:05.50". Floors rather than rounds,
+// so the readout never shows a moment the video hasn't reached yet.
+function fmtPrecise(t) {
+  if (!(t > 0)) t = 0;
+  var cs = Math.floor(t * 100 + 1e-6);
+  var h = Math.floor(cs / 360000), m = Math.floor(cs / 6000) % 60;
+  var s = Math.floor(cs / 100) % 60, c = cs % 100;
+  function pad(n) { return (n < 10 ? '0' : '') + n; }
+  return (h ? h + ':' + pad(m) : m) + ':' + pad(s) + '.' + pad(c);
+}
+
+var timeTimer = null;
+var timeBase = [];   // per tile: last position the player reported, and when
+var timeShown = [];  // per tile: last value drawn, to keep the readout monotonic
+
+function showTimeOn() { return localStorage.getItem('showTime') === '1'; }
+
+function applyShowTime() {
+  var on = showTimeOn();
+  document.body.classList.toggle('show-time', on);
+  if (on && !timeTimer) { timeTimer = setInterval(timeTick, 50); timeTick(); }
+  else if (!on && timeTimer) { clearInterval(timeTimer); timeTimer = null; }
+}
+
+function timeTick() {
+  var now = performance.now();
+  for (var i = 0; i < N_TILES; i++) {
+    var p = players[i];
+    if (!p || !loaded[i]) { timeBase[i] = timeShown[i] = null; continue; }
+    var raw, st, dur, rate;
+    try {
+      raw = p.getCurrentTime() || 0;
+      st = p.getPlayerState();
+      dur = (p.getDuration && p.getDuration()) || 0;
+      rate = (p.getPlaybackRate && p.getPlaybackRate()) || 1;
+    } catch (e) { continue; }
+
+    // The API reports the position only a few times a second. Between those
+    // reports, advance it by the clock so the hundredths actually tick
+    // instead of jumping in quarter-second steps.
+    var b = timeBase[i];
+    if (!b || raw !== b.raw) b = timeBase[i] = { raw: raw, at: now };
+    var t = st === 1 ? raw + (now - b.at) / 1000 * rate : raw;
+    if (dur && t > dur) t = dur;
+    // A fresh report can land a hair behind the clock's estimate; hold the
+    // number rather than flicker backwards. A real seek moves more than
+    // half a second and goes straight through.
+    var last = timeShown[i];
+    if (st === 1 && last != null && t < last && last - t < 0.5) t = last;
+    timeShown[i] = t;
+
+    var text = fmtPrecise(t) + ' / ' + (dur ? fmtPrecise(dur) : '–:––.––');
+    if (loopOn[i]) {
+      text += '\n⟳ ' + fmtPrecise(loopStart[i]) + ' → ' + fmtPrecise(loopStart[i] + loopLenOf(i));
+    }
+    var el = $('.time-badge', tileEl(i));
+    if (el.textContent !== text) el.textContent = text;
+  }
+}
+
 /* ---------- settings ---------- */
 function openSettings() {
   $('#api-key-input').value = getApiKey();
   $('#skip-input').value = localStorage.getItem('skipSecs') || '';
   $('#loop-input').value = localStorage.getItem('loopSecs') || '';
+  $('#time-toggle').checked = showTimeOn();
   $('#settings-overlay').classList.add('open');
 }
 $('#btn-settings').addEventListener('click', openSettings);
@@ -1152,6 +1250,9 @@ $('#btn-settings-save').addEventListener('click', function () {
     toast('Loop length must be a number of seconds (0–3600)');
     return;
   }
+  if ($('#time-toggle').checked) localStorage.setItem('showTime', '1');
+  else localStorage.removeItem('showTime');
+  applyShowTime();
   updateSkipButtons();
   updateLoopButtons(); // tiles without their own length follow the new default
   toast('Settings saved ✓');
@@ -1172,6 +1273,7 @@ applyGridMode();
 updateSkipButtons();
 restoreLoopLens();
 updateLoopButtons();
+applyShowTime();
 // Settings from retired player modes (Invidious ad-free, mixed audio)
 ['adFree', 'invInstance', 'mixAudio', 'audioApis'].forEach(function (k) {
   localStorage.removeItem(k);
